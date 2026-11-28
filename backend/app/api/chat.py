@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import uuid
 from datetime import datetime
 from typing import Any, AsyncIterator, Dict, List, Optional
@@ -174,72 +175,104 @@ async def send_message(
         .all()
     )
     history = list(reversed(latest_rows))
+    history_dicts = [
+        {"role": m.role, "content": m.content, "metadata_json": m.metadata_json}
+        for m in history
+    ]
     messages = [{"role": m.role, "content": m.content} for m in history]
 
     platform_ctx = chat_research.get_platform_context(db, page_context=req.page_context)
-    target = chat_research.extract_target_from_message(req.content)
+    targets = chat_research.extract_all_targets_from_message(req.content)
 
     async def event_generator() -> AsyncIterator[str]:
         full_response_parts: List[str] = []
         scan_data: Optional[Dict[str, Any]] = None
+        multi_scans: List[Dict[str, Any]] = []
         research_data: Optional[Dict[str, Any]] = None
+        client_action: Optional[Dict[str, Any]] = None
         engine_mode = "openrouter" if api_key else "builtin_research"
 
         db_local = next(get_db())
         try:
-            # Step 1: Run live scan or live web research
-            if target:
-                target_label = target["raw_input"]
-                yield f"data: {json.dumps({'status': f'Scanning {target_label} (ML + DNS + WHOIS + HTTP)...'})}\n\n"
-                try:
-                    scan_data = await chat_research.scan_url_or_domain(target, db_local, save_to_history=True)
-                except Exception as e:
-                    logger.warning(f"URL scan failed: {e}")
+            # Step 0: Check for direct workspace tasks (theme, thresholds, navigation, history, utilities)
+            task_result = None if targets else chat_research.execute_chat_task(req.content, db_local)
+            if task_result:
+                client_action = task_result.get("client_action")
+                if task_result.get("demo_target"):
+                    targets_to_scan = [task_result["demo_target"]]
+                else:
+                    targets_to_scan = []
+                    reply_text = task_result.get("reply", "")
+                    for chunk in re.findall(r"\S+\s*", reply_text) or [reply_text]:
+                        full_response_parts.append(chunk)
+                        yield f"data: {json.dumps({'chunk': chunk})}\n\n"
+                        await asyncio.sleep(0.012)
             else:
-                q_lower = req.content.lower().strip()
-                is_short_greeting = q_lower in {"hi", "hello", "hey", "thanks", "thank you"}
-                if not is_short_greeting and len(q_lower) > 3:
-                    yield f"data: {json.dumps({'status': 'Researching platform & live web sources...'})}\n\n"
-                    try:
-                        research_data = await dns_lookup.web_research(req.content, max_results=5)
-                    except Exception as e:
-                        logger.warning(f"Web research failed: {e}")
+                targets_to_scan = targets
 
-            # Step 2: Stream from OpenRouter if configured, else built-in unlimited synthesizer
-            used_fallback = False
-            if api_key:
-                yield f"data: {json.dumps({'status': f'Generating response ({model})...'})}\n\n"
-                try:
-                    async for chunk in openrouter.stream_chat_completion(
-                        api_key=api_key,
-                        model=model,
-                        messages=messages,
+            # Step 1: Run live scan or live web research (unless task already replied)
+            if not full_response_parts:
+                if targets_to_scan:
+                    target_label = ", ".join(t["raw_input"] for t in targets_to_scan)
+                    yield f"data: {json.dumps({'status': f'Scanning {target_label} (ML + DNS + WHOIS + HTTP)...'})}\n\n"
+                    try:
+                        multi_scans = await asyncio.gather(
+                            *(chat_research.scan_url_or_domain(t, db_local, save_to_history=True) for t in targets_to_scan)
+                        )
+                        scan_data = multi_scans[0] if multi_scans else None
+                    except Exception as e:
+                        logger.warning(f"URL scan failed: {e}")
+                else:
+                    q_lower = req.content.lower().strip().rstrip("!.?")
+                    is_casual = q_lower in {
+                        "hi", "hello", "hey", "hii", "yo", "thanks", "thank you", "thx", "ty",
+                        "ok", "okay", "cool", "awesome", "great", "bye", "goodbye",
+                        "how are you", "who are you", "what can you do", "help",
+                    }
+                    if not is_casual and len(q_lower) > 3:
+                        yield f"data: {json.dumps({'status': 'Researching live sources & analyzing...'})}\n\n"
+                        try:
+                            research_data = await dns_lookup.web_research(req.content, max_results=5)
+                        except Exception as e:
+                            logger.warning(f"Web research failed: {e}")
+
+                # Step 2: Stream from OpenRouter if configured, else realistic built-in assistant
+                used_fallback = False
+                if api_key:
+                    yield f"data: {json.dumps({'status': f'Generating response ({model})...'})}\n\n"
+                    try:
+                        async for chunk in openrouter.stream_chat_completion(
+                            api_key=api_key,
+                            model=model,
+                            messages=messages,
+                            scan_data=scan_data,
+                            research_data=research_data,
+                            platform_ctx=platform_ctx,
+                        ):
+                            full_response_parts.append(chunk)
+                            yield f"data: {json.dumps({'chunk': chunk})}\n\n"
+                    except Exception as e:
+                        logger.warning(f"OpenRouter streaming error, falling back to built-in research engine: {e}")
+                        used_fallback = True
+                        engine_mode = "builtin_research_fallback"
+
+                if not api_key or used_fallback:
+                    synthesized = chat_research.build_local_unlimited_response(
+                        user_message=req.content,
                         scan_data=scan_data,
                         research_data=research_data,
                         platform_ctx=platform_ctx,
-                    ):
+                        history=history_dicts[:-1],
+                        multi_scans=multi_scans,
+                    )
+                    # Stream smoothly in natural word clusters so typing feels responsive & realistic
+                    tokens = re.findall(r"\S+\s*", synthesized)
+                    step = 3
+                    for i in range(0, len(tokens), step):
+                        chunk = "".join(tokens[i:i + step])
                         full_response_parts.append(chunk)
                         yield f"data: {json.dumps({'chunk': chunk})}\n\n"
-                except Exception as e:
-                    logger.warning(f"OpenRouter streaming error, falling back to built-in research engine: {e}")
-                    used_fallback = True
-                    engine_mode = "builtin_research_fallback"
-                    notice = f"> *OpenRouter unavailable ({str(e)}). Switched to DNS Shield Built-in Research Engine.*\n\n"
-                    full_response_parts.append(notice)
-                    yield f"data: {json.dumps({'chunk': notice})}\n\n"
-
-            if not api_key or used_fallback:
-                synthesized = chat_research.build_local_unlimited_response(
-                    user_message=req.content,
-                    scan_data=scan_data,
-                    research_data=research_data,
-                    platform_ctx=platform_ctx,
-                )
-                # Stream smoothly in line/paragraph chunks
-                for line in synthesized.splitlines(keepends=True):
-                    full_response_parts.append(line)
-                    yield f"data: {json.dumps({'chunk': line})}\n\n"
-                    await asyncio.sleep(0.01)
+                        await asyncio.sleep(0.015)
 
             full_text = "".join(full_response_parts)
             research_links = (research_data or {}).get("results") if research_data else None
@@ -247,6 +280,7 @@ async def send_message(
                 scan_data=scan_data,
                 research_results=research_links,
                 engine_mode=engine_mode,
+                client_action=client_action,
             )
 
             assistant_msg = ChatMessage(
@@ -259,7 +293,7 @@ async def send_message(
             db_local.add(assistant_msg)
             db_local.commit()
 
-            yield f"data: {json.dumps({'done': True, 'metadata': metadata})}\n\n"
+            yield f"data: {json.dumps({'done': True, 'metadata': metadata, 'client_action': client_action})}\n\n"
         finally:
             db_local.close()
 

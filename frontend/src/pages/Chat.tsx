@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
+import { useNavigate } from 'react-router-dom'
 import {
   MessageSquare, Plus, Trash2, Send, Edit2, CheckSquare,
   Bot, User, ChevronDown, ChevronUp, Sparkles, Shield, Globe, HelpCircle
@@ -10,6 +11,7 @@ import {
 } from '../api/client'
 import MarkdownRenderer from '../components/MarkdownRenderer'
 import ScanIntelligenceCard from '../components/ScanIntelligenceCard'
+import { useThemeStore } from '../store/themeStore'
 
 const SUGGESTED_PROMPTS = [
   {
@@ -158,6 +160,7 @@ function TypingIndicator({ streamText, statusText }: { streamText: string; statu
 // ── Main Chat Page ────────────────────────────────────────────────────────────
 
 export default function Chat() {
+  const navigate = useNavigate()
   const [sessions, setSessions] = useState<ChatSession[]>([])
   const [activeSession, setActiveSession] = useState<string | null>(null)
   const [messages, setMessages] = useState<ChatMessage[]>([])
@@ -262,11 +265,16 @@ export default function Chat() {
           setStatusText('')
           setStreamText(acc)
         },
-        onDone: async () => {
+        onDone: async (_meta, clientAction) => {
           setStreamText('')
           setStatusText('')
           await loadMessages(sid!)
           await loadSessions()
+          if (clientAction?.type === 'refresh_theme') {
+            await useThemeStore.getState().loadFromServer()
+          } else if (clientAction?.type === 'navigate' && clientAction.path) {
+            navigate(clientAction.path)
+          }
         },
       })
     } catch (e: any) {
@@ -377,7 +385,7 @@ export default function Chat() {
                   color: 'var(--color-primary)',
                   border: '1px solid var(--color-primary)44',
                 }}>
-                  {chatStatus.openrouter_configured ? `OpenRouter · ${chatStatus.model}` : 'Built-in Research & Scanner Engine'}
+                  {chatStatus.openrouter_configured ? `OpenRouter · ${chatStatus.model}` : 'Smart Assistant & URL Scanner'}
                 </span>
               )}
             </h1>

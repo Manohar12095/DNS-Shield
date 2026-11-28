@@ -306,19 +306,37 @@ async def _duckduckgo_html_results(query: str, max_results: int = 5) -> List[Dic
         return []
 
 
+def _clean_research_query(query: str) -> str:
+    """Strip conversational filler so search engines and Wikipedia hit the core topic."""
+    q = query.strip()
+    prefixes = (
+        r"^(?:hey|hi|hello|please|can you|could you|would you|tell me|explain|"
+        r"what is meant by|what is|what are|who is|who was|how does|how do|"
+        r"how to|why does|why is|research about|research on|research|search for|"
+        r"define|meaning of|describe|give me details about|give me info on)\s+"
+    )
+    for _ in range(3):
+        cleaned = re.sub(prefixes, "", q, flags=re.IGNORECASE).strip()
+        if cleaned == q:
+            break
+        q = cleaned
+    return q.rstrip("?!.").strip() or query.strip()
+
+
 async def _wikipedia_research(query: str, max_results: int = 2) -> List[Dict[str, str]]:
-    """Query Wikipedia search & summary REST API for authoritative technical context."""
+    """Query Wikipedia search & full intro extracts for authoritative context."""
     try:
         import httpx
 
+        clean_q = _clean_research_query(query)
         headers = {"User-Agent": "DNS-Shield-Research-Bot/1.0"}
-        async with httpx.AsyncClient(timeout=6, headers=headers) as client:
+        async with httpx.AsyncClient(timeout=7, headers=headers) as client:
             search_resp = await client.get(
                 "https://en.wikipedia.org/w/api.php",
                 params={
                     "action": "query",
                     "list": "search",
-                    "srsearch": query,
+                    "srsearch": clean_q,
                     "srlimit": max_results,
                     "format": "json",
                 },
@@ -331,20 +349,41 @@ async def _wikipedia_research(query: str, max_results: int = 2) -> List[Dict[str
                 title = item.get("title", "")
                 if not title:
                     continue
-                summary_resp = await client.get(
-                    f"https://en.wikipedia.org/api/rest_v1/page/summary/{quote_plus(title.replace(' ', '_'))}"
+                extract_resp = await client.get(
+                    "https://en.wikipedia.org/w/api.php",
+                    params={
+                        "action": "query",
+                        "prop": "extracts|info",
+                        "exintro": "1",
+                        "explaintext": "1",
+                        "inprop": "url",
+                        "titles": title,
+                        "format": "json",
+                    },
                 )
-                if summary_resp.status_code == 200:
-                    sdata = summary_resp.json()
-                    extract = sdata.get("extract", "")
-                    page_url = sdata.get("content_urls", {}).get("desktop", {}).get("page", "")
-                    if extract:
-                        results.append({
-                            "title": title,
-                            "url": page_url or f"https://en.wikipedia.org/wiki/{quote_plus(title.replace(' ', '_'))}",
-                            "snippet": extract[:600],
-                            "source": "Wikipedia",
-                        })
+                extract_text = ""
+                page_url = f"https://en.wikipedia.org/wiki/{quote_plus(title.replace(' ', '_'))}"
+                if extract_resp.status_code == 200:
+                    pages = extract_resp.json().get("query", {}).get("pages", {})
+                    for page in pages.values():
+                        extract_text = (page.get("extract") or "").strip()
+                        page_url = page.get("fullurl") or page_url
+                        break
+                if not extract_text:
+                    summary_resp = await client.get(
+                        f"https://en.wikipedia.org/api/rest_v1/page/summary/{quote_plus(title.replace(' ', '_'))}"
+                    )
+                    if summary_resp.status_code == 200:
+                        sdata = summary_resp.json()
+                        extract_text = sdata.get("extract", "")
+                        page_url = sdata.get("content_urls", {}).get("desktop", {}).get("page", page_url)
+                if extract_text:
+                    results.append({
+                        "title": title,
+                        "url": page_url,
+                        "snippet": extract_text[:1400],
+                        "source": "Wikipedia",
+                    })
             return results
     except Exception as e:
         logger.warning(f"Wikipedia research failed: {e}")
@@ -356,15 +395,16 @@ async def web_research(query: str, max_results: int = 5) -> Dict[str, Any]:
     Perform parallel multi-source web research (DuckDuckGo Instant Answer,
     DuckDuckGo Web Snippets, and Wikipedia).
     """
-    ia_task = asyncio.create_task(duckduckgo_search(query))
-    ddg_task = asyncio.create_task(_duckduckgo_html_results(query, max_results=max_results))
-    wiki_task = asyncio.create_task(_wikipedia_research(query, max_results=2))
+    clean_q = _clean_research_query(query)
+    ia_task = asyncio.create_task(duckduckgo_search(clean_q))
+    ddg_task = asyncio.create_task(_duckduckgo_html_results(clean_q, max_results=max_results))
+    wiki_task = asyncio.create_task(_wikipedia_research(clean_q, max_results=2))
 
     ia_summary, ddg_results, wiki_results = await asyncio.gather(ia_task, ddg_task, wiki_task)
 
     combined: List[Dict[str, str]] = []
     seen_urls = set()
-    for item in ddg_results + wiki_results:
+    for item in wiki_results + ddg_results:
         u = item.get("url", "")
         if u and u in seen_urls:
             continue
@@ -372,6 +412,7 @@ async def web_research(query: str, max_results: int = 5) -> Dict[str, Any]:
         combined.append(item)
 
     return {
+        "query": clean_q,
         "instant_summary": ia_summary,
         "results": combined[:max_results + 2],
     }

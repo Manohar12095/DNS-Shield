@@ -1,17 +1,22 @@
 """
-Chat Research, URL/Domain Scanner, Platform Knowledge Base, and Built-in Synthesizer.
-Provides:
-  1. URL and domain extraction from natural-language prompts.
-  2. Full URL/domain security scanning (ML XGBoost+SHAP, DNS, WHOIS, HTTP/TLS probe, URL heuristics, web research).
-  3. Complete DNS Shield platform knowledge & live database telemetry context.
-  4. Built-in unlimited research & explanation engine when OpenRouter is unconfigured or unavailable.
+Chat Research, URL/Domain Scanner, Agentic Task Executor, Platform Knowledge Base,
+and Conversational Synthesizer.
+Works realistically both with OpenRouter and completely offline/keyless via:
+  1. Multi-URL/domain extraction & full live scanning (ML + DNS + WHOIS + HTTP + Web).
+  2. Real platform task execution (theme switching, threshold tuning, navigation,
+     scan history queries, Base64/Hex/entropy utilities, demo scans).
+  3. Multi-turn conversational memory & follow-up Q&A on previous scans/topics.
+  4. Natural, helpful dialogue + multi-source web research synthesis.
 """
 from __future__ import annotations
 
+import ast
 import asyncio
+import base64
 import ipaddress
 import json
 import logging
+import operator
 import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -23,13 +28,13 @@ from app.ml.features import (
     build_evidence_string,
     contains_encoding_pattern,
     extract_per_query_features,
+    shannon_entropy,
 )
 from app.models.models import ScanHistory, UserSettings
 from app.services import dns_lookup
 
 logger = logging.getLogger(__name__)
 
-# Common file extensions that look like domain TLDs in text (e.g. main.py, logs.csv)
 _IGNORED_EXTENSIONS = {
     "py", "ts", "tsx", "js", "jsx", "css", "html", "htm", "json", "md", "txt",
     "csv", "pcap", "pcapng", "yaml", "yml", "toml", "ini", "env", "bat", "sh",
@@ -54,57 +59,46 @@ DNS Shield is an enterprise-grade DNS Tunneling Detection & Threat Intelligence 
 - Frontend: React 18, TypeScript, Vite, Tailwind CSS, Zustand (theming), Recharts (analytics charts), Lucide Icons.
 - Backend: FastAPI (Python), SQLAlchemy + SQLite (`scan_history`, `chat_sessions`, `chat_messages`, `user_settings`), Fernet AES-128 encryption for API keys.
 - ML & Explainability: XGBoost binary classifier (300 estimators, max_depth=6, learning_rate=0.05) + SHAP TreeExplainer for per-prediction feature attribution.
-- Network & Intel Services: `dnspython` (A, AAAA, CNAME, MX, TXT, NS, SOA), `python-whois` (registrar, creation/expiration, domain age), `scapy` (PCAP packet parsing), HTTP/TLS metadata prober, and multi-source web research (DuckDuckGo + Wikipedia), plus optional OpenRouter LLM streaming.
+- Network & Intel Services: `dnspython` (A, AAAA, CNAME, MX, TXT, NS, SOA), `python-whois` (registrar, creation/expiration, domain age), `scapy` (PCAP packet parsing), HTTP/TLS metadata prober, and multi-source web research (DuckDuckGo + Wikipedia).
 
 2. WEBSITE PAGES & FEATURES:
 - Dashboard (`/`): Live threat metrics (Total Scans, Flagged Tunneling, High Volume Bursts, Low & Slow Beaconing), 14-day Risk Score Over Time area chart, Benign vs Tunneling classification pie chart, Top Offending Domains, and Recent Flagged Activity.
 - Analyze (`/analyze`):
-  * Single Query Inspection: Enter any domain/subdomain, query type (`A`, `AAAA`, `TXT`, `MX`, `CNAME`, `NULL`, `PTR`), response code (`NOERROR`, `NXDOMAIN`, `SERVFAIL`, `REFUSED`), response length, and TTL. Returns Risk Score (0-100), Tunneling Verdict, Confidence %, SHAP feature contributions, and human-readable evidence.
-  * Batch CSV Upload: Upload `.csv` logs (`timestamp, source_ip, query_name, query_type, response_code, response_len, ttl`) to classify every row and inspect aggregated detections.
-  * PCAP File Upload: Upload `.pcap` / `.pcapng` packet captures (Wireshark/tcpdump). Extracts DNS query packets using Scapy and classifies them automatically.
-- AI Chat & Floating AI Chat Box (`/chat` + bottom-right launcher on all pages):
-  * Explains how DNS Shield works, its features, ML/SHAP math, and current page context.
-  * Automatically scans any URL or domain pasted in chat (runs ML + SHAP + DNS + WHOIS + HTTP/TLS probe + URL structure inspection + web reputation research).
-  * Researches and answers cybersecurity, DNS, networking, and general technical questions with unlimited detailed Markdown explanations.
-- History (`/history`): Searchable/paginated audit log of all scans, filterable by "Show only flagged records", with one-click **Export Report (HTML)** executive security report and Print support.
-- Settings (`/settings`): Theme modes (Dark, Light, System), custom Primary/Accent/Background colors, presets (Cyber Green, Midnight Blue, High Contrast), font size, OpenRouter API key (encrypted at rest) & model selection, and advanced CY-04 Detection Thresholds (Burst Rate qpm, Shannon Entropy bits, Beaconing Variance).
+  * Single Query Inspection: Inspects query name, query type (`A`, `AAAA`, `TXT`, `MX`, `CNAME`, `NULL`, `PTR`), response code, response length, and TTL with Risk Score (0-100), SHAP contributions, and evidence.
+  * Batch CSV Upload: Upload `.csv` logs (`timestamp, source_ip, query_name, query_type, response_code, response_len, ttl`).
+  * PCAP File Upload: Upload `.pcap` / `.pcapng` Wireshark/tcpdump captures; extracts DNS queries with Scapy and classifies them.
+- AI Chat & Floating AI Chat Box (`/chat` + bottom-right widget on all pages):
+  * Answers questions about DNS Shield, cybersecurity, and general topics.
+  * Automatically scans any URL or domain pasted in chat (ML + DNS + WHOIS + HTTP + URL structure + Web Research).
+  * Executes workspace tasks directly from chat (theme changes, threshold updates, page navigation, scan history queries, Base64/entropy tools).
+- History (`/history`): Paginated audit log of all scans, filterable to flagged threats, with one-click **Export Report (HTML)** executive reporting.
+- Settings (`/settings`): Theme modes (Dark, Light, System), custom colors & presets (Cyber Green, Midnight Blue, High Contrast), font size, OpenRouter LLM config, and CY-04 thresholds.
 
 3. DETECTION METHODOLOGY (HYBRID ML + CY-04 HEURISTICS):
-- 23 Engineered Features:
-  * Entropy: `entropy` (full domain Shannon entropy), `normalized_entropy` (0-1), `ngram_entropy_2` (bigram), `ngram_entropy_3` (trigram), `subdomain_entropy` (leftmost label).
-  * Structure: `label_count`, `max_label_length`, `avg_label_length`, `query_length`.
-  * Character Composition: `digit_ratio`, `vowel_consonant_ratio`, `contains_base64_pattern` (detects Base64/Base32/Hex payloads).
-  * Protocol & Response: `response_len`, `ttl`, `is_nxdomain`, and one-hot query types (`qt_a`, `qt_aaaa`, `qt_txt`, `qt_mx`, `qt_cname`, `qt_null`, `qt_ptr`, `qt_other`).
-- Hybrid Risk Score Formula (0-100): `min(100, confidence * 70 + rule_score)` where rule boosts add +20 (entropy > threshold), +15 (Base64/Base32/Hex pattern), +10 (TXT or NULL record), +10 (label_count > 5), +20 (high-volume burst), +15 (low-and-slow beaconing).
-- Session Heuristics (CY-04):
-  * High-Volume Burst: Query rate > Burst Threshold (default 50 qpm) or burst z-score > 3.0.
-  * Low-and-Slow Beaconing: Interval std-dev < Beaconing Threshold (default 0.1s) + elevated entropy (>3.0) + high unique subdomain ratio (>0.7).
-
-4. QUICK TEST EXAMPLES:
-- Suspicious Tunneling Sample: `aGVsbG93b3JsZHRlc3RkYXRh.evil-tunnel.net` (especially with `TXT` or `NULL`).
-- Benign Sample: `www.google.com` (`A`).
+- 23 Engineered Features: `entropy`, `normalized_entropy`, `ngram_entropy_2`, `ngram_entropy_3`, `subdomain_entropy`, `label_count`, `max_label_length`, `avg_label_length`, `query_length`, `digit_ratio`, `vowel_consonant_ratio`, `contains_base64_pattern`, `response_len`, `ttl`, `is_nxdomain`, and one-hot query types.
+- Hybrid Risk Score Formula (0-100): `min(100, confidence * 70 + rule_score)`.
+- Session Heuristics (CY-04): High-Volume Burst (>50 qpm default) and Low-and-Slow Beaconing (interval std-dev <0.1s + entropy >3.0 + unique subdomain ratio >0.7).
 === END PLATFORM REFERENCE ===
 """
 
 
-def extract_target_from_message(message: str) -> Optional[Dict[str, Any]]:
-    """
-    Extract the primary URL or domain from a user message.
-    Ignores common source/data file extensions (e.g. .py, .csv, .pcap, .tsx).
-    """
+def extract_all_targets_from_message(message: str) -> List[Dict[str, Any]]:
+    """Extract up to 3 distinct URLs or domains from a user message."""
     if not message:
-        return None
+        return []
 
-    # 1. Explicit URL match (http:// or https://)
+    targets: List[Dict[str, Any]] = []
+    seen_domains = set()
+
     url_re = re.compile(r"(https?://[^\s<>\"'`\)\]]+)", re.IGNORECASE)
-    url_matches = url_re.findall(message)
-    for raw_url in url_matches:
+    for raw_url in url_re.findall(message):
         cleaned = raw_url.rstrip(".,;:!?\"'")
         parsed = urlparse(cleaned)
         host = (parsed.hostname or "").lower().strip(".")
-        if not host:
+        if not host or host in seen_domains:
             continue
-        return {
+        seen_domains.add(host)
+        targets.append({
             "raw_input": cleaned,
             "is_url": True,
             "scheme": parsed.scheme.lower(),
@@ -112,21 +106,20 @@ def extract_target_from_message(message: str) -> Optional[Dict[str, Any]]:
             "port": parsed.port,
             "path": parsed.path or "/",
             "query": parsed.query or "",
-        }
+        })
 
-    # 2. Bare domain / hostname match (e.g. aGVsbG8.evil-tunnel.net or google.com/test)
     domain_re = re.compile(
         r"\b([a-zA-Z0-9](?:[a-zA-Z0-9\-_]{0,62}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9\-_]{0,62}[a-zA-Z0-9])?)+)(/[^\s<>\"'`]*)?\b"
     )
     for match in domain_re.finditer(message):
         host = match.group(1).lower().strip(".")
         path_part = match.group(2) or ""
+        if host in seen_domains:
+            continue
         parts = host.split(".")
         tld = parts[-1]
 
-        # Skip version numbers like 1.0.0 or file names like script.py / data.csv
         if all(p.isdigit() for p in parts):
-            # Allow valid IPv4 addresses only if explicitly scanned with intent or path
             try:
                 ipaddress.ip_address(host)
             except ValueError:
@@ -139,18 +132,24 @@ def extract_target_from_message(message: str) -> Optional[Dict[str, Any]]:
         if len(host) < 4:
             continue
 
-        raw_input = f"{host}{path_part}"
-        return {
-            "raw_input": raw_input,
+        seen_domains.add(host)
+        targets.append({
+            "raw_input": f"{host}{path_part}",
             "is_url": bool(path_part),
             "scheme": "https" if path_part else "",
             "domain": host,
             "port": None,
             "path": path_part or "/",
             "query": "",
-        }
+        })
 
-    return None
+    return targets[:3]
+
+
+def extract_target_from_message(message: str) -> Optional[Dict[str, Any]]:
+    """Extract the primary URL or domain from a user message."""
+    targets = extract_all_targets_from_message(message)
+    return targets[0] if targets else None
 
 
 def inspect_url_structure(target: Dict[str, Any], features: Dict[str, Any]) -> List[Dict[str, str]]:
@@ -347,7 +346,6 @@ async def scan_url_or_domain(target: Dict[str, Any], db: Session, save_to_histor
     raw_features = ml_result.get("raw_features", {})
     url_signals = inspect_url_structure(target, raw_features)
 
-    # Combine ML risk score with DNS/WHOIS/URL structural findings
     combined_risk = float(ml_result.get("risk_score", 0.0))
     dns_records = lookup_data.get("dns_records", [])
     whois_info = lookup_data.get("whois", {})
@@ -361,7 +359,6 @@ async def scan_url_or_domain(target: Dict[str, Any], db: Session, save_to_histor
         combined_risk = min(100.0, combined_risk + 15.0)
 
     if not dns_records and not http_info.get("reachable"):
-        # Unresolved domain — slight bump if entropy is already elevated
         if raw_features.get("entropy", 0) > entropy_t:
             combined_risk = min(100.0, combined_risk + 10.0)
 
@@ -425,21 +422,297 @@ def get_platform_context(db: Session, page_context: Optional[str] = None) -> Dic
             "entropy_threshold": settings.entropy_threshold if settings else 3.5,
             "beaconing_threshold": settings.beaconing_threshold if settings else 0.1,
         },
+        "theme_mode": settings.theme_mode if settings else "dark",
         "model": settings.openrouter_model if settings else "openai/gpt-4o-mini",
         "has_openrouter_key": bool(settings and settings.openrouter_api_key_encrypted),
     }
+
+
+def _safe_eval_math(expr: str) -> Optional[float]:
+    """Safely evaluate basic arithmetic expressions (+, -, *, /, **, %)."""
+    ops = {
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.Div: operator.truediv,
+        ast.Pow: operator.pow,
+        ast.Mod: operator.mod,
+        ast.USub: operator.neg,
+    }
+
+    def _eval(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return float(node.value)
+        if isinstance(node, ast.BinOp) and type(node.op) in ops:
+            right = _eval(node.right)
+            if isinstance(node.op, ast.Pow) and abs(right) > 100:
+                raise ValueError("Exponent too large")
+            return ops[type(node.op)](_eval(node.left), right)
+        if isinstance(node, ast.UnaryOp) and type(node.op) in ops:
+            return ops[type(node.op)](_eval(node.operand))
+        raise ValueError("Unsupported expression")
+
+    tree = ast.parse(expr.strip(), mode="eval")
+    return _eval(tree.body)
+
+
+def execute_chat_task(user_message: str, db: Session) -> Optional[Dict[str, Any]]:
+    """
+    Detect and execute real workspace tasks or utility calculations requested in chat:
+      - Theme switching & font size updates (returns client_action='refresh_theme')
+      - Detection threshold tuning (entropy, burst, beaconing)
+      - Navigation to website pages (returns client_action='navigate')
+      - Querying live ScanHistory records & top threats
+      - Triggering a live demo/sample scan
+      - Base64/Hex decode/encode, Shannon entropy check, and arithmetic calculation
+    Returns dict {reply, client_action?, demo_target?} or None if message is regular Q&A.
+    """
+    q = user_message.strip()
+    ql = q.lower()
+
+    # 1. Theme & Appearance Control
+    if any(w in ql for w in ("theme", "mode", "color", "font size", "text size", "dark", "light", "midnight", "cyber green", "high contrast")):
+        settings = db.query(UserSettings).filter(UserSettings.id == 1).first()
+        if settings and any(act in ql for act in ("switch", "change", "set", "enable", "turn on", "make", "apply", "use")):
+            changes: List[str] = []
+            if "light" in ql:
+                settings.theme_mode = "light"
+                changes.append("Theme mode → **Light**")
+            elif "dark" in ql:
+                settings.theme_mode = "dark"
+                changes.append("Theme mode → **Dark**")
+            elif "system" in ql:
+                settings.theme_mode = "system"
+                changes.append("Theme mode → **System Preference**")
+
+            if "midnight" in ql or "blue" in ql:
+                settings.theme_mode = "dark"
+                settings.background_color = "#0f172a"
+                settings.primary_color = "#38bdf8"
+                settings.accent_color = "#818cf8"
+                changes.append("Preset → **Midnight Blue**")
+            elif "cyber green" in ql or "green" in ql or "default theme" in ql:
+                settings.theme_mode = "dark"
+                settings.background_color = "#0a0a0a"
+                settings.primary_color = "#10b981"
+                settings.accent_color = "#3b82f6"
+                changes.append("Preset → **Cyber Green**")
+            elif "high contrast" in ql or "contrast" in ql:
+                settings.theme_mode = "dark"
+                settings.background_color = "#000000"
+                settings.primary_color = "#00ff88"
+                settings.accent_color = "#00cfff"
+                changes.append("Preset → **High Contrast**")
+
+            if "large" in ql or "bigger" in ql:
+                settings.font_size = "lg"
+                changes.append("Font size → **Large**")
+            elif "small" in ql or "smaller" in ql:
+                settings.font_size = "sm"
+                changes.append("Font size → **Small**")
+            elif "medium" in ql or "normal" in ql:
+                settings.font_size = "md"
+                changes.append("Font size → **Medium**")
+
+            if changes:
+                db.commit()
+                return {
+                    "reply": (
+                        "Done! I updated your **DNS Shield Appearance Settings** and applied them live:\n\n"
+                        + "\n".join(f"- {c}" for c in changes)
+                        + "\n\nLet me know if you want to switch back or customize anything else."
+                    ),
+                    "client_action": {"type": "refresh_theme"},
+                }
+
+    # 2. Detection Threshold Tuning
+    if "threshold" in ql or ("reset" in ql and any(w in ql for w in ("detection", "entropy", "burst", "beacon"))):
+        settings = db.query(UserSettings).filter(UserSettings.id == 1).first()
+        if settings:
+            if "reset" in ql:
+                settings.entropy_threshold = 3.5
+                settings.burst_threshold = 50.0
+                settings.beaconing_threshold = 0.1
+                db.commit()
+                return {
+                    "reply": (
+                        "I've reset all **CY-04 detection thresholds** back to recommended defaults:\n\n"
+                        "- **Entropy Threshold:** `3.5` bits\n"
+                        "- **Burst Rate Threshold:** `50.0` qpm\n"
+                        "- **Beaconing Variance Threshold:** `0.1`s"
+                    ),
+                    "client_action": None,
+                }
+            num_match = re.search(r"(\d+(?:\.\d+)?)", ql)
+            if num_match and any(act in ql for act in ("set", "change", "update", "make")):
+                val = float(num_match.group(1))
+                updated: Optional[str] = None
+                if "entropy" in ql and 0.5 <= val <= 8.0:
+                    settings.entropy_threshold = val
+                    updated = f"**Entropy Threshold** updated to `{val}` bits"
+                elif "burst" in ql and 1.0 <= val <= 10000.0:
+                    settings.burst_threshold = val
+                    updated = f"**Burst Rate Threshold** updated to `{val}` qpm"
+                elif "beacon" in ql and 0.001 <= val <= 60.0:
+                    settings.beaconing_threshold = val
+                    updated = f"**Beaconing Variance Threshold** updated to `{val}`s"
+                if updated:
+                    db.commit()
+                    return {
+                        "reply": f"Done — {updated}. All future scans and URL checks will use this new threshold.",
+                        "client_action": None,
+                    }
+
+    # 3. Navigation Tasks
+    nav_triggers = ("open ", "go to ", "navigate to ", "take me to ", "show me the ")
+    if any(ql.startswith(t) or f" {t}" in f" {ql}" for t in nav_triggers):
+        route_map = [
+            (("dashboard", "home"), "/", "Dashboard"),
+            (("analyze", "scanner", "csv", "pcap"), "/analyze", "Analyze"),
+            (("history", "audit", "report", "logs"), "/history", "Scan History"),
+            (("setting", "preferences", "config"), "/settings", "Settings"),
+            (("full chat", "chat page"), "/chat", "AI Chat Workspace"),
+        ]
+        for keywords, path, label in route_map:
+            if any(k in ql for k in keywords):
+                return {
+                    "reply": f"Opening the **{label}** page (`{path}`) for you now.",
+                    "client_action": {"type": "navigate", "path": path},
+                }
+
+    # 4. Live Scan History / Threat Summary Task
+    history_phrases = (
+        "recent scan", "last scan", "scan history", "recent threat", "flagged domain",
+        "flagged threat", "top offending", "my scans", "how many scans", "summarize dashboard",
+        "show threats", "show flagged",
+    )
+    if any(p in ql for p in history_phrases):
+        total = db.query(ScanHistory).count()
+        flagged = db.query(ScanHistory).filter(ScanHistory.is_tunneling == True).count()
+        recent_rows = (
+            db.query(ScanHistory)
+            .order_by(ScanHistory.created_at.desc())
+            .limit(8)
+            .all()
+        )
+        if not recent_rows:
+            return {
+                "reply": (
+                    "Your scan history is currently empty (`0` scans recorded). "
+                    "You can paste any URL right here (for example `https://aGVsbG93b3JsZHRlc3RkYXRh.evil-tunnel.net`) "
+                    "or say **\"run a test scan\"** to populate your first detection!"
+                ),
+                "client_action": None,
+            }
+        lines = [
+            "### Live Scan History & Threat Summary\n",
+            f"- **Total Scans:** `{total}` · **Flagged as Tunneling:** `{flagged}`\n",
+            "| Status | Target / Query | Source | Risk Score | Time (UTC) |",
+            "|---|---|---|---|---|",
+        ]
+        for r in recent_rows:
+            status = "FLAGGED" if r.is_tunneling else "CLEAN"
+            score = f"{r.risk_score:.0f}/100" if r.risk_score is not None else "—"
+            ts = r.created_at.strftime("%Y-%m-%d %H:%M") if r.created_at else "—"
+            ref = (r.input_ref or "—").replace("|", "\\|")
+            lines.append(f"| **{status}** | `{ref}` | {r.source_type} | `{score}` | {ts} |")
+        lines.append("\nAsk me about any of these domains, or say **\"open history\"** to export an HTML report.")
+        return {"reply": "\n".join(lines), "client_action": None}
+
+    # 5. Demo / Test Scan Task
+    if any(p in ql for p in ("run a test scan", "test scan", "demo scan", "test a malicious", "test suspicious")):
+        return {
+            "reply": "",
+            "demo_target": {
+                "raw_input": "https://aGVsbG93b3JsZHRlc3RkYXRh.evil-tunnel.net",
+                "is_url": True,
+                "scheme": "https",
+                "domain": "agvsbg93b3jszhrlc3rkyxrh.evil-tunnel.net",
+                "port": None,
+                "path": "/",
+                "query": "",
+            },
+        }
+
+    # 6. Utility Tasks: Base64 Decode/Encode, Shannon Entropy, Arithmetic
+    b64_dec = re.match(r"^(?:decode|base64\s+decode)\s+([A-Za-z0-9+/=_-]{4,})$", q, re.IGNORECASE)
+    if b64_dec:
+        token = b64_dec.group(1)
+        try:
+            padded = token + "=" * (-len(token) % 4)
+            decoded_bytes = base64.b64decode(padded, validate=False)
+            decoded_text = decoded_bytes.decode("utf-8", errors="replace")
+            return {
+                "reply": (
+                    f"### Base64 Decode Result\n"
+                    f"- **Input:** `{token}`\n"
+                    f"- **Decoded Output:** `{decoded_text}`\n"
+                    f"- **Shannon Entropy:** `{shannon_entropy(token):.3f}` bits"
+                ),
+                "client_action": None,
+            }
+        except Exception as e:
+            return {"reply": f"Could not decode `{token}` as Base64 ({e}).", "client_action": None}
+
+    b64_enc = re.match(r"^(?:encode|base64\s+encode)\s+(.+)$", q, re.IGNORECASE)
+    if b64_enc:
+        raw = b64_enc.group(1).strip()
+        encoded = base64.b64encode(raw.encode("utf-8")).decode("ascii")
+        return {
+            "reply": (
+                f"### Base64 Encode Result\n"
+                f"- **Input:** `{raw}`\n"
+                f"- **Base64 Output:** `{encoded}`\n"
+                f"- **Encoded Entropy:** `{shannon_entropy(encoded):.3f}` bits"
+            ),
+            "client_action": None,
+        }
+
+    ent_match = re.match(r"^(?:calculate\s+|check\s+|what is the\s+)?entropy\s+(?:of\s+)?[`'\"]?([^\s`'\"]+)[`'\"]?$", q, re.IGNORECASE)
+    if ent_match:
+        sample = ent_match.group(1)
+        ent = shannon_entropy(sample)
+        note = "High randomness (typical of encoded/tunneling labels)" if ent > 3.5 else "Moderate/low randomness (typical of normal text)"
+        return {
+            "reply": (
+                f"### Shannon Entropy Analysis\n"
+                f"- **Input:** `{sample}` (`{len(sample)}` chars)\n"
+                f"- **Shannon Entropy:** `{ent:.3f}` bits\n"
+                f"- **Assessment:** {note}"
+            ),
+            "client_action": None,
+        }
+
+    math_match = re.match(r"^(?:calculate|compute|eval|what is|what's)\s+([0-9\.\+\-\*/\(\)\s\^%]+)\??$", ql)
+    if math_match:
+        expr = math_match.group(1).replace("^", "**")
+        try:
+            res = _safe_eval_math(expr)
+            if res is not None:
+                display = int(res) if res.is_integer() else round(res, 6)
+                return {
+                    "reply": f"`{math_match.group(1).strip()}` = **{display}**",
+                    "client_action": None,
+                }
+        except Exception:
+            pass
+
+    return None
 
 
 def build_scan_metadata(
     scan_data: Optional[Dict[str, Any]] = None,
     research_results: Optional[List[Dict[str, str]]] = None,
     engine_mode: str = "builtin_research",
+    client_action: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
-    """Serialize structured card metadata for the frontend chat UI."""
-    if not scan_data and not research_results:
+    """Serialize structured card metadata & optional client actions for the frontend chat UI."""
+    if not scan_data and not research_results and not client_action:
         return None
 
     payload: Dict[str, Any] = {"engine_mode": engine_mode}
+    if client_action:
+        payload["client_action"] = client_action
     if scan_data:
         ml = scan_data["ml_result"]
         whois = scan_data["whois"]
@@ -482,47 +755,35 @@ def build_scan_metadata(
 
 
 def _format_platform_guide(query_lower: str, platform_ctx: Dict[str, Any]) -> str:
-    """Generate rich, thorough documentation about DNS Shield tailored to the user's question."""
+    """Generate rich, tailored documentation about DNS Shield."""
     t = platform_ctx["thresholds"]
     page = platform_ctx.get("page_context", "/")
     sections: List[str] = [
-        "## DNS Shield — Platform Guide & Technical Deep Dive\n",
+        "## How DNS Shield Works\n",
         (
-            "DNS Shield is an AI-assisted **DNS Tunneling Detection & Threat Intelligence Platform** "
-            "designed to spot hidden data exfiltration, covert Command-and-Control (C2) channels, and suspicious domains/URLs "
-            "that bypass traditional port-53 firewalls."
+            "**DNS Shield** detects covert **DNS Tunneling**, **Data Exfiltration**, and **C2 Beaconing** "
+            "by combining Machine Learning (XGBoost + SHAP), CY-04 traffic heuristics, live DNS/WHOIS/HTTP intelligence, "
+            "and this interactive AI Assistant."
         ),
-        "\n### 1. Core Features & Pages",
-        "| Page | Route | What It Does |",
+        "\n### Website Pages & Capabilities",
+        "| Page | Route | Key Features |",
         "|---|---|---|",
-        "| **Dashboard** | `/` | Real-time threat overview: total scans, tunneling detections, burst & beaconing counts, 14-day risk chart, traffic pie chart, and top offending domains. |",
-        "| **Analyze** | `/analyze` | Inspect **Single Queries**, **Batch CSV Logs** (`timestamp, source_ip, query_name, query_type, response_code, response_len, ttl`), or **Wireshark `.pcap` / `.pcapng`** captures with SHAP explainability. |",
-        "| **AI Intelligence Chat** | `/chat` & Floating Chat Box | Interactive assistant & URL scanner: paste any URL/domain for live ML + DNS + WHOIS + HTTP + Web Research scanning, or ask unlimited cybersecurity & platform questions. |",
-        "| **History** | `/history` | Paginated audit log of all scans (including chat URL scans), filterable to flagged threats, with one-click **Export Report (HTML)** executive reporting. |",
-        "| **Settings** | `/settings` | Customize UI theme (Cyber Green, Midnight Blue, High Contrast, Light), font size, OpenRouter LLM key & model, and CY-04 detection thresholds. |",
-        "\n### 2. How Detection Works Under the Hood",
-        "1. **Feature Extraction (23 Signals):** Computes **Shannon Entropy**, **Normalized Entropy**, **Bigram & Trigram Entropy**, **Subdomain Entropy**, **Label Count**, **Max/Avg Label Length**, **Digit Ratio**, **Vowel-to-Consonant Ratio**, **Base64/Base32/Hex pattern regex**, **TTL**, **Response Length**, **NXDOMAIN flag**, and **Query Type** (`A`, `AAAA`, `TXT`, `MX`, `CNAME`, `NULL`, `PTR`).",
-        "2. **XGBoost Classifier + SHAP Explainability:** A gradient-boosted decision tree predicts tunneling probability (`0–100%`), while **SHAP TreeExplainer** calculates the exact positive or negative contribution of each feature.",
-        "3. **Hybrid Risk Score (`0–100`):** Combines ML confidence with deterministic rule boosts (`min(100, confidence * 70 + rule_score)`):",
-        f"   - **Entropy > {t['entropy_threshold']} bits:** `+20` points",
-        "   - **Base64 / Base32 / Hex encoded subdomain:** `+15` points",
-        "   - **TXT or NULL query type:** `+10` points",
-        "   - **Deep subdomain nesting (> 5 labels):** `+10` points",
-        f"   - **High-Volume Burst (> {t['burst_threshold']} qpm):** `+20` points",
-        f"   - **Low-and-Slow Beaconing (interval std-dev < {t['beaconing_threshold']}s):** `+15` points",
-        "\n### 3. Live Workspace Telemetry (Your Instance)",
-        f"- **Current Page Context:** `{page}`",
-        f"- **Total Scans Recorded:** `{platform_ctx['total_scans']}` (`{platform_ctx['flagged_count']}` flagged as tunneling, `{platform_ctx['high_volume_count']}` high-volume bursts, `{platform_ctx['low_and_slow_count']}` low-and-slow beacons)",
+        "| **Dashboard** | `/` | Real-time threat counters, 14-day risk timeline, traffic pie chart, top offending domains, and recent alerts. |",
+        "| **Analyze** | `/analyze` | Inspect **Single Queries**, **Batch CSV Logs**, or **Wireshark `.pcap`/`.pcapng`** captures with SHAP breakdowns. |",
+        "| **AI Chat & Box** | `/chat` & Widget | Paste any URL to scan it, ask platform or general questions, or ask me to switch themes, change thresholds, or inspect history. |",
+        "| **History** | `/history` | Searchable audit table of all scans with **Export Report (HTML)** executive reporting. |",
+        "| **Settings** | `/settings` | Theme customization, font scaling, OpenRouter optional LLM integration, and CY-04 thresholds. |",
+        "\n### Your Current Workspace Status",
+        f"- **Active Page:** `{page}` · **Theme:** `{platform_ctx.get('theme_mode', 'dark')}`",
+        f"- **Scans Logged:** `{platform_ctx['total_scans']}` total (`{platform_ctx['flagged_count']}` flagged as tunneling)",
         f"- **Active Thresholds:** Entropy `{t['entropy_threshold']}` bits · Burst `{t['burst_threshold']}` qpm · Beaconing `{t['beaconing_threshold']}s`",
-        "\n### 4. Try Scanning or Testing Right Here",
-        "- Paste any URL or domain directly into this chat box (for example: `https://aGVsbG93b3JsZHRlc3RkYXRh.evil-tunnel.net` or `https://github.com`) to trigger a full live scan.",
-        "- Or test in **Analyze → Single Query** using `aGVsbG93b3JsZHRlc3RkYXRh.evil-tunnel.net` with `TXT` vs `www.google.com` with `A`.",
+        "\nTry asking me to **\"switch to midnight blue\"**, **\"show recent threats\"**, or paste any **URL** to run a live scan!",
     ]
     return "\n".join(sections)
 
 
 def _format_url_scan_report(scan_data: Dict[str, Any]) -> str:
-    """Format a comprehensive, detailed Markdown security dossier for a scanned URL/domain."""
+    """Format a comprehensive, human-friendly security dossier for a scanned URL/domain."""
     domain = scan_data["domain"]
     raw_input = scan_data["raw_input"]
     verdict = scan_data["verdict"]
@@ -536,132 +797,246 @@ def _format_url_scan_report(scan_data: Dict[str, Any]) -> str:
     web_results = scan_data.get("web_results", [])
 
     lines: List[str] = [
-        f"## Full URL & DNS Security Scan: `{raw_input}`\n",
-        f"**Overall Threat Verdict:** **{verdict} Risk** (`{risk}/100`)  ",
-        f"**Target Hostname:** `{domain}` · **ML Tunneling Classifier:** `{'FLAGGED (Tunneling/C2)' if ml.get('is_tunneling') else 'CLEAN'}` (`{ml.get('confidence', 0)*100:.1f}%` confidence)\n",
+        f"## Scan Report: `{raw_input}`\n",
+        f"I scanned **`{domain}`** across our ML classifier, live DNS, WHOIS, HTTP/TLS endpoint probe, and web reputation sources. "
+        f"Overall verdict: **{verdict} Risk (`{risk}/100`)** — ML tunneling confidence is **`{ml.get('confidence', 0)*100:.1f}%`**.\n",
         f"> {ml.get('evidence_text', '')}\n",
-        "### 1. Machine Learning & Lexical Feature Metrics",
-        "| Metric | Observed Value | Baseline / Interpretation |",
+        "### 1. Lexical & Entropy Signals",
+        "| Metric | Observed | Normal Baseline |",
         "|---|---|---|",
-        f"| **Shannon Entropy (Full Domain)** | `{feats.get('entropy', 0):.3f}` bits | Normal domains ~`1.5–2.8`; >`3.5` suggests encoding/randomness |",
-        f"| **Subdomain Entropy** | `{feats.get('subdomain_entropy', 0):.3f}` bits | Measures leftmost label randomness |",
-        f"| **Normalized Entropy** | `{feats.get('normalized_entropy', 0):.3f}` | Scale `0.0–1.0` independent of string length |",
-        f"| **Bigram / Trigram Entropy** | `{feats.get('ngram_entropy_2', 0):.3f}` / `{feats.get('ngram_entropy_3', 0):.3f}` | Detects non-dictionary character transitions |",
-        f"| **Query Length & Labels** | `{feats.get('query_length', 0)}` chars · `{feats.get('label_count', 0)}` labels | Max label length: `{feats.get('max_label_length', 0)}` chars |",
-        f"| **Digit Ratio** | `{feats.get('digit_ratio', 0)*100:.1f}%` | High numeric ratio can signal hex/DGA payloads |",
-        f"| **Encoding Pattern (Base64/32/Hex)** | `{'Detected' if feats.get('contains_base64_pattern') else 'None'}` | Signature check for `iodine` / `dnscat2` style chunks |",
+        f"| **Shannon Entropy** | `{feats.get('entropy', 0):.3f}` bits | `1.5–2.8` normal · `>3.5` encoded/random |",
+        f"| **Subdomain Entropy** | `{feats.get('subdomain_entropy', 0):.3f}` bits | Measures leftmost subdomain randomness |",
+        f"| **Length / Labels** | `{feats.get('query_length', 0)}` chars · `{feats.get('label_count', 0)}` labels | Max label: `{feats.get('max_label_length', 0)}` chars |",
+        f"| **Encoding Pattern** | `{'Base64/32/Hex Detected' if feats.get('contains_base64_pattern') else 'None'}` | Tunneling payload indicator |",
     ]
 
     top_feats = ml.get("feature_contributions", [])
     if top_feats:
-        lines.append("\n### 2. Top SHAP Feature Drivers")
+        lines.append("\n### 2. Top Driving Features")
         for f in top_feats[:5]:
-            direction = "increases risk" if f["impact"] > 0 else "reduces risk"
-            lines.append(
-                f"- **`{f['feature']}`** = `{f['value']:.3f}` (SHAP impact: `{f['impact']:+.3f}` — {direction})"
-            )
+            direction = "pushes risk up" if f["impact"] > 0 else "lowers risk"
+            lines.append(f"- **`{f['feature']}`** = `{f['value']:.3f}` (impact `{f['impact']:+.3f}` — {direction})")
 
-    lines.append("\n### 3. URL & Structural Security Signals")
+    lines.append("\n### 3. URL Structure Findings")
     for sig in signals:
         icon = "🔴" if sig["severity"] == "high" else ("🟠" if sig["severity"] == "medium" else ("🔵" if sig["severity"] == "low" else "🟢"))
         lines.append(f"- {icon} **{sig['label']}**: {sig['detail']}")
 
-    lines.append("\n### 4. Live DNS Infrastructure Records")
+    lines.append("\n### 4. Live DNS & WHOIS")
     if dns_records:
-        lines.append("| Record Type | Value |")
+        lines.append("| Type | Value |")
         lines.append("|---|---|")
-        for r in dns_records[:15]:
+        for r in dns_records[:12]:
             val = str(r["value"]).replace("|", "\\|")
             lines.append(f"| `{r['record_type']}` | `{val}` |")
     else:
-        lines.append("- No live DNS records resolved (`NXDOMAIN`, timeout, or non-existent domain).")
+        lines.append("- No live DNS records resolved (`NXDOMAIN` or unreachable).")
 
-    lines.append("\n### 5. WHOIS & Registration Intelligence")
-    lines.append(f"- **Registrar:** {whois.get('registrar') or 'Unavailable / Private'}")
-    lines.append(f"- **Created:** {whois.get('creation_date') or 'Unknown'}" + (f" (**Age:** `{whois['age_days']} days`)" if whois.get("age_days") is not None else ""))
-    if whois.get("expiration_date"):
-        lines.append(f"- **Expires:** {whois['expiration_date']}")
-    lines.append(f"- **Organization / Country:** {whois.get('org') or 'Not public'} / {whois.get('country') or 'Unknown'}")
+    lines.append(
+        f"- **WHOIS:** Registrar `{whois.get('registrar') or 'Unavailable'}` · "
+        f"Created `{whois.get('creation_date') or 'Unknown'}`"
+        + (f" (`{whois['age_days']} days` old)" if whois.get("age_days") is not None else "")
+    )
 
-    lines.append("\n### 6. Live HTTP / TLS Endpoint Probe")
+    lines.append("\n### 5. Live HTTP / TLS Probe")
     if http.get("reachable"):
         sec = http.get("security_headers", {})
-        lines.append(f"- **HTTP Status:** `{http.get('status_code')}` (`{'HTTPS/TLS' if http.get('uses_https') else 'Plaintext HTTP'}`)")
-        lines.append(f"- **Final URL:** `{http.get('final_url')}`" + (" *(redirected)*" if http.get("redirected") else ""))
+        lines.append(
+            f"- **Status:** `{http.get('status_code')}` over `{'HTTPS' if http.get('uses_https') else 'HTTP'}` · Final URL: `{http.get('final_url')}`"
+        )
         if http.get("title"):
             lines.append(f"- **Page Title:** {http['title']}")
         if http.get("description"):
-            lines.append(f"- **Meta Description:** {http['description']}")
-        if http.get("server"):
-            lines.append(f"- **Server Header:** `{http['server']}`")
+            lines.append(f"- **Description:** {http['description']}")
         lines.append(
             f"- **Security Headers:** HSTS=`{'Yes' if sec.get('strict_transport_security') else 'No'}` · "
             f"CSP=`{'Yes' if sec.get('content_security_policy') else 'No'}` · "
             f"X-Frame-Options=`{sec.get('x_frame_options') or 'Missing'}`"
         )
     else:
-        reason = http.get("skipped_reason") or http.get("error") or "Unreachable"
-        lines.append(f"- **Status:** Endpoint not reachable via HTTP/HTTPS ({reason}).")
+        lines.append(f"- Endpoint did not respond over HTTP/HTTPS ({http.get('skipped_reason') or http.get('error') or 'Unreachable'}).")
 
     if web_results or scan_data.get("web_summary"):
-        lines.append("\n### 7. Web Reputation & Background Research")
+        lines.append("\n### 6. Web Reputation Findings")
         if scan_data.get("web_summary"):
-            lines.append(f"- **Summary:** {scan_data['web_summary']}")
-        for wr in web_results[:4]:
-            lines.append(f"- [{wr['title']}]({wr['url']}) *({wr['source']})*: {wr['snippet']}")
+            lines.append(f"- {scan_data['web_summary']}")
+        for wr in web_results[:3]:
+            lines.append(f"- [{wr['title']}]({wr['url']}) *({wr['source']})*: {wr['snippet'][:260]}")
 
-    lines.append("\n### 8. Recommended Next Actions")
-    if verdict == "High":
-        lines.extend([
-            "- **Block & Isolate:** Block queries to this domain at your recursive DNS resolver / firewall and inspect host process logs for DNS tunneling agents (`iodine`, `dnscat2`, `cobaltstrike`).",
-            "- **Check Temporal Logs:** Upload the host's DNS logs or `.pcap` capture to the **Analyze** page to check for burst rate (`>50 qpm`) or low-and-slow beaconing.",
-        ])
-    elif verdict == "Medium":
-        lines.extend([
-            "- **Verify Legitimacy:** Review whether the subdomain is an automated CDN, anti-spam verification token, or tracking pixel before whitelisting.",
-            "- **Monitor Frequency:** Track query cadence and `TXT`/`NULL` record ratios in **History**.",
-        ])
-    else:
-        lines.extend([
-            "- **Low Risk Observed:** No strong DNS tunneling or structural URL red flags were found. Continue standard monitoring if the domain is unfamiliar.",
-        ])
+    lines.append("\nYou can ask follow-up questions like **\"why was it flagged?\"**, **\"how do I block it?\"**, or **\"decode the subdomain\"**.")
+    return "\n".join(lines)
 
+
+def _format_multi_scan_comparison(scans: List[Dict[str, Any]]) -> str:
+    """Format side-by-side comparison when the user provides multiple URLs/domains."""
+    lines = [
+        "## Multi-Target Security Comparison\n",
+        "| Target | Verdict | Risk Score | ML Tunneling | Entropy | HTTP Status |",
+        "|---|---|---|---|---|---|",
+    ]
+    for s in scans:
+        ml = s["ml_result"]
+        ent = ml.get("raw_features", {}).get("entropy", 0.0)
+        http = s["http_info"]
+        http_lbl = f"`{http.get('status_code')}`" if http.get("reachable") else "Unreachable"
+        lines.append(
+            f"| `{s['domain']}` | **{s['verdict']}** | `{s['combined_risk_score']}/100` | "
+            f"`{'Yes' if ml.get('is_tunneling') else 'No'}` ({ml.get('confidence', 0)*100:.0f}%) | `{ent:.2f}` | {http_lbl} |"
+        )
+    lines.append("\n---\n")
+    lines.append(_format_url_scan_report(scans[0]))
     return "\n".join(lines)
 
 
 def _built_in_cyber_topic(query_lower: str) -> Optional[str]:
-    """Rich built-in technical knowledge for core cybersecurity & DNS topics."""
+    """Natural, detailed built-in technical answers for core security & networking topics."""
     if any(k in query_lower for k in ("iodine", "dnscat", "dns2tcp", "tunneling tool", "how dns tunneling work", "what is dns tunneling")):
         return (
-            "### Deep Dive: How DNS Tunneling Works & Common Tools\n"
-            "DNS (Port 53 UDP/TCP) is almost universally allowed out of corporate networks for name resolution. "
-            "**DNS Tunneling** abuses this trust by encapsulating non-DNS traffic (SSH, TCP, C2 commands, or stolen files) inside DNS queries and responses:\n\n"
-            "1. **Upstream Exfiltration (Query Subdomains):** Data is sliced into chunks, encoded in **Base64, Base32, or Hex**, and prepended as subdomains (e.g., `4a6f686e20446f65.c2.attacker.com`).\n"
-            "2. **Recursive Forwarding:** Your local DNS resolver cannot find the random subdomain in cache, so it forwards the query iteratively until it reaches the attacker's **Authoritative Nameserver**.\n"
-            "3. **Downstream C2 (Response Records):** The attacker's server decodes the query and replies using high-capacity records like **`TXT`**, **`NULL`**, or **`CNAME`** with near-zero **TTL (`0–10s`)** to prevent caching.\n\n"
-            "**Common Tunneling Utilities:**\n"
-            "- **`iodine`:** IPv4-over-DNS tunnel supporting `NULL` and `TXT` records with Base32/Base64/Base128 encoding.\n"
-            "- **`dnscat2`:** Encrypted C2 channel over `TXT`, `MX`, `CNAME`, `A`, and `AAAA` records.\n"
-            "- **`dns2tcp`:** Lightweight TCP-over-DNS proxy using `TXT` / `KEY` records.\n"
-            "- **APT Low-and-Slow Beacons:** Periodic queries (e.g., every 60s with std-dev `<0.1s`) designed to evade volume-based thresholds."
+            "### How DNS Tunneling Works (and How Attackers Abuse It)\n"
+            "Because firewalls almost always leave **Port 53 (DNS)** open so users can browse the web, attackers hide stolen data and remote commands inside normal-looking DNS traffic:\n\n"
+            "1. **Data Encoding (Upstream):** Sensitive data is chunked, encoded in **Base64, Base32, or Hex**, and placed in subdomains like `aGVsbG8gd29ybGQ.c2.attacker.com`.\n"
+            "2. **Recursive Relay:** Your local DNS resolver forwards the uncached query out to the attacker's authoritative nameserver.\n"
+            "3. **Command Responses (Downstream):** The attacker replies using large **`TXT`**, **`NULL`**, or **`CNAME`** records with near-zero **TTL (`0–10s`)**.\n\n"
+            "**Common Tools:** `iodine` (IPv4-over-DNS), `dnscat2` (encrypted C2), `dns2tcp` (TCP proxy), and custom APT low-and-slow beacons."
         )
     if any(k in query_lower for k in ("entropy", "shannon", "shap", "xgboost", "machine learning", "ml model")):
         return (
-            "### Deep Dive: Entropy Math, XGBoost & SHAP in DNS Shield\n"
-            "- **Shannon Entropy ($H$):** Measures randomness per character:\n"
-            "  `H(X) = -sum(p(x) * log2(p(x)))`\n"
-            "  Human-readable labels (`www`, `google`, `mail`) typically measure `1.5–2.8` bits. Encrypted or Base64-encoded payloads (`aGVsbG93b3JsZA`) jump to `3.5–4.6+` bits.\n"
-            "- **N-Gram & Normalized Entropy:** Bigram/trigram entropy catches unnatural character transitions (e.g., `qxz` or `9k2`), while normalized entropy (`0.0–1.0`) prevents short labels from hiding.\n"
-            "- **XGBoost + SHAP:** Instead of a black-box score, SHAP computes exact additive feature contributions for every query so SOC analysts see *why* a domain scored `88/100` (e.g., `entropy +0.42`, `contains_base64_pattern +0.31`, `qt_txt +0.18`)."
+            "### Shannon Entropy, XGBoost & SHAP Explained Simply\n"
+            "- **Shannon Entropy (`H = -sum(p * log2(p))`):** Measures character unpredictability. Normal words like `google` or `mail` score around `1.5–2.8` bits, whereas Base64/encrypted tunneling strings jump above `3.5–4.5` bits.\n"
+            "- **XGBoost Classifier:** Evaluates 23 features simultaneously (entropy, n-gram entropy, subdomain depth, digit ratio, Base64 patterns, TTL, and query types) to predict tunneling probability.\n"
+            "- **SHAP Values:** Break down each prediction transparently so you can see exactly *which* features increased or lowered the risk score."
         )
-    if any(k in query_lower for k in ("prevent", "mitigate", "mitigation", "block", "defend", "protect")):
+    if any(k in query_lower for k in ("prevent", "mitigate", "mitigation", "block", "defend", "protect", "fix")):
         return (
-            "### Defending Against DNS Tunneling & Malicious URLs\n"
-            "1. **Egress DNS Control:** Force all endpoints to use internal recursive resolvers and block direct outbound Port 53 (`UDP/TCP`) & unauthorized DoH/DoT resolvers.\n"
-            "2. **Inspect High-Risk Record Types:** Alert on anomalous **`TXT`**, **`NULL`**, and high-frequency **`NXDOMAIN`** bursts.\n"
-            "3. **Deploy Entropy & Cadence Analytics:** Flag subdomains with Shannon entropy `> 3.5`, unique subdomain ratio `> 0.7`, or low-variance periodic beaconing.\n"
-            "4. **Response Policy Zones (RPZ) & Threat Feeds:** Sinkhole newly registered domains (`age < 30 days`) and known C2 infrastructure."
+            "### Practical Ways to Block & Mitigate DNS Tunneling\n"
+            "1. **Enforce Internal DNS Resolvers:** Block direct outbound Port 53 (`UDP/TCP`) from workstations and restrict unauthorized DNS-over-HTTPS (DoH) endpoints.\n"
+            "2. **Monitor `TXT` / `NULL` & `NXDOMAIN` Spikes:** Legitimate clients rarely send sustained `TXT`/`NULL` bursts or hundreds of unique uncached subdomains.\n"
+            "3. **Sinkhole High-Risk Domains (RPZ):** Block newly registered domains (`age < 30 days`) and domains triggering entropy `> 3.5` + beaconing regularity.\n"
+            "4. **Inspect Endpoint Processes:** Correlate suspicious DNS queries with the local process initiating them (`powershell`, `iodine`, unknown binaries)."
         )
+    if any(k in query_lower for k in ("what is dns", "how does dns work", "dns record", "txt record", "nxdomain", "ttl")):
+        return (
+            "### How DNS Works & Key Record Types\n"
+            "**DNS (Domain Name System)** translates human-readable names like `github.com` into IP addresses (`A` for IPv4, `AAAA` for IPv6).\n\n"
+            "- **`A` / `AAAA`:** Maps domain names to IPv4 / IPv6 addresses.\n"
+            "- **`CNAME`:** Alias pointing one domain name to another canonical domain.\n"
+            "- **`MX`:** Mail exchange servers handling email for the domain.\n"
+            "- **`NS`:** Authoritative nameservers responsible for the domain's DNS zone.\n"
+            "- **`TXT`:** Arbitrary text records (SPF/DKIM verification — often abused in DNS tunneling!).\n"
+            "- **`TTL` (Time to Live):** How many seconds resolvers cache the answer; `0–10s` prevents caching.\n"
+            "- **`NXDOMAIN`:** Response meaning the queried domain does not exist (often spikes during DGA or scanning)."
+        )
+    if any(k in query_lower for k in ("phishing", "https", "tls", "ssl", "firewall", "vpn", "c2", "command and control", "dga")):
+        return (
+            "### Network & Web Security Concepts\n"
+            "- **HTTPS / TLS:** Encrypts traffic between browser and server and verifies identity via certificates, preventing eavesdropping and tampering.\n"
+            "- **C2 (Command & Control):** Infrastructure attackers use to send instructions to compromised machines; DNS tunneling is a stealthy C2 transport.\n"
+            "- **DGA (Domain Generation Algorithms):** Malware generates hundreds of pseudo-random domains daily to evade static blocklists, causing `NXDOMAIN` bursts.\n"
+            "- **Phishing Signals:** Look for lookalike domains (`xn--` punycode), newly registered domains, missing HTTPS/HSTS, or deceptive subdomains."
+        )
+    return None
+
+
+def _get_last_scan_from_history(history: Optional[List[Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
+    """Find the most recent scan metadata in the conversation for follow-up questions."""
+    if not history:
+        return None
+    for msg in reversed(history):
+        meta_raw = msg.get("metadata_json")
+        if msg.get("role") == "assistant" and meta_raw:
+            try:
+                parsed = json.loads(meta_raw)
+                if parsed.get("scan"):
+                    return parsed["scan"]
+            except Exception:
+                continue
+    return None
+
+
+def _handle_conversational_and_followups(
+    user_message: str,
+    history: Optional[List[Dict[str, Any]]],
+    platform_ctx: Dict[str, Any],
+) -> Optional[str]:
+    """Handle natural greetings, social chatter, and context-aware follow-up questions."""
+    ql = user_message.lower().strip().rstrip("!.?")
+
+    # Greetings & conversational openers
+    if ql in {"hi", "hello", "hey", "hii", "helo", "yo", "good morning", "good afternoon", "good evening"}:
+        return (
+            "Hey! I'm **DNS Shield AI** — ready whenever you are.\n\n"
+            "You can chat with me naturally, paste **any URL or domain** for a full security scan, "
+            "ask me to **perform tasks** (like switching themes, checking recent threats, or adjusting thresholds), "
+            "or ask any question about cybersecurity, tech, or how this site works. What would you like to explore?"
+        )
+
+    if any(p in ql for p in ("how are you", "how r u", "how's it going", "whats up", "what's up")):
+        return (
+            f"Doing great and keeping an eye on your DNS telemetry! Right now you have **{platform_ctx.get('total_scans', 0)}** "
+            f"scans logged (`{platform_ctx.get('flagged_count', 0)}` flagged).\n\n"
+            "How can I help you today? Paste a URL to scan, ask a question, or give me a task!"
+        )
+
+    if any(p in ql for p in ("who are you", "what are you", "your name", "what can you do", "help")):
+        return (
+            "I'm **DNS Shield AI**, your built-in threat intelligence assistant and website guide. Here's what we can do together right now:\n\n"
+            "- **Scan any URL or domain:** Paste a link like `https://example.com` and I'll inspect its ML tunneling score, Shannon entropy, live DNS records, WHOIS age, HTTP/TLS headers, and web reputation.\n"
+            "- **Perform tasks on the website:** Tell me *\"switch to midnight blue\"*, *\"open analyze page\"*, *\"set entropy threshold to 3.8\"*, *\"show recent threats\"*, or *\"decode base64 aGVsbG8=\"*.\n"
+            "- **Answer & research any question:** Ask about DNS tunneling, cybersecurity concepts, how this platform works, or any general topic!"
+        )
+
+    if ql in {"thanks", "thank you", "thx", "ty", "cool", "awesome", "great", "nice", "ok", "okay"}:
+        return "Anytime! Let me know if you want to scan another URL, inspect your scan history, or ask another question."
+
+    if ql in {"bye", "goodbye", "see you"}:
+        return "Take care! Your DNS Shield assistant is always right here in the corner whenever you need a scan or quick answer."
+
+    # Context-aware follow-up on the most recently scanned domain
+    last_scan = _get_last_scan_from_history(history)
+    if last_scan:
+        followup_triggers = (
+            "why was it flagged", "why did it flag", "why is it", "explain more", "tell me more",
+            "more details", "what does that mean", "is it safe", "should i block", "how to block",
+            "summarize", "dns records", "whois", "risk score", "elaborate",
+        )
+        if any(t in ql for t in followup_triggers):
+            domain = last_scan.get("domain", "that domain")
+            verdict = last_scan.get("verdict", "Unknown")
+            score = last_scan.get("risk_score", 0)
+            ent = last_scan.get("raw_features", {}).get("entropy", 0)
+            b64 = last_scan.get("raw_features", {}).get("contains_base64_pattern", False)
+            top = last_scan.get("top_features", [])
+            dns_list = last_scan.get("dns_records", [])
+            whois = last_scan.get("whois", {})
+
+            parts = [f"### Follow-up on `{domain}` (`{verdict} Risk`, `{score}/100`)\n"]
+            if "safe" in ql or "block" in ql:
+                if verdict == "High":
+                    parts.append(
+                        f"**No — `{domain}` looks high-risk and should be blocked/investigated.** "
+                        "Block it at your DNS resolver (RPZ/firewall) and check which internal host issued queries to it."
+                    )
+                elif verdict == "Medium":
+                    parts.append(
+                        f"**Treat `{domain}` with caution.** It has moderate anomalies (score `{score}/100`). "
+                        "Confirm whether it belongs to a known SaaS/CDN or verification token before allowing it."
+                    )
+                else:
+                    parts.append(
+                        f"**`{domain}` appears low-risk (`{score}/100`)** with normal entropy (`{ent}`) and no tunneling signatures."
+                    )
+            else:
+                parts.append(
+                    f"- **Why it scored `{score}/100`:** {last_scan.get('evidence_text', '')}\n"
+                    f"- **Entropy & Encoding:** Shannon entropy is `{ent}` bits; Base64/Hex pattern: `{'Yes' if b64 else 'No'}`.\n"
+                    f"- **DNS & WHOIS:** `{len(dns_list)}` DNS records resolved; Registrar `{whois.get('registrar') or 'Unavailable'}`"
+                    + (f" (`{whois['age_days']} days` old)." if whois.get("age_days") is not None else ".")
+                )
+                if top:
+                    drivers = ", ".join(f"`{f['feature']}` ({f['impact']:+.2f})" for f in top[:3])
+                    parts.append(f"- **Primary ML Drivers:** {drivers}")
+            return "\n".join(parts)
+
     return None
 
 
@@ -670,63 +1045,77 @@ def build_local_unlimited_response(
     scan_data: Optional[Dict[str, Any]],
     research_data: Optional[Dict[str, Any]],
     platform_ctx: Dict[str, Any],
+    history: Optional[List[Dict[str, Any]]] = None,
+    multi_scans: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """
-    Generate an unrestricted, comprehensive, well-structured Markdown response
-    using live scan data, live multi-source web research, and platform knowledge.
+    Generate a realistic, conversational, thorough Markdown response without requiring
+    any external LLM API key — combining live scans, conversation memory,
+    platform expertise, and multi-source web research.
     """
     q_lower = user_message.lower().strip()
 
-    # 1. URL / Domain Scan Dossier
+    # 1. Multi-URL comparison or Single URL Scan
+    if multi_scans and len(multi_scans) > 1:
+        return _format_multi_scan_comparison(multi_scans)
     if scan_data:
         return _format_url_scan_report(scan_data)
 
-    # 2. Platform / Website Questions
+    # 2. Conversational greetings / small-talk / follow-ups on last scan
+    conv_reply = _handle_conversational_and_followups(user_message, history, platform_ctx)
+    if conv_reply:
+        return conv_reply
+
+    # 3. Platform / Website Questions
     platform_keywords = (
         "this website", "this site", "this platform", "dns shield", "how does it work",
-        "how it works", "features", "feature", "what can you do", "help me", "guide",
-        "dashboard", "analyze page", "history page", "settings page", "pcap", "csv",
-        "cy-04", "threshold", "explain page", "current page",
+        "how it works", "features", "feature", "dashboard", "analyze page", "history page",
+        "settings page", "pcap", "csv", "cy-04", "explain page", "current page",
     )
-    is_platform_query = any(k in q_lower for k in platform_keywords)
-    if is_platform_query:
+    if any(k in q_lower for k in platform_keywords):
         base = _format_platform_guide(q_lower, platform_ctx)
         cyber_extra = _built_in_cyber_topic(q_lower)
-        if cyber_extra:
-            return f"{base}\n\n---\n\n{cyber_extra}"
-        return base
+        return f"{base}\n\n---\n\n{cyber_extra}" if cyber_extra else base
 
-    # 3. General / Cybersecurity / Unlimited Research Questions
-    parts: List[str] = [f"## Research & Analysis: {user_message.strip()}\n"]
-
+    # 4. General Knowledge + Cybersecurity + Live Web Research Synthesis
     cyber_section = _built_in_cyber_topic(q_lower)
-    if cyber_section:
-        parts.append(cyber_section)
-
     instant = (research_data or {}).get("instant_summary", "")
     results = (research_data or {}).get("results", [])
 
+    parts: List[str] = []
+
+    if cyber_section:
+        parts.append(cyber_section)
+
     if instant:
-        parts.append("\n### Key Overview\n" + instant)
+        if not cyber_section:
+            parts.append(f"### {user_message.strip().rstrip('?')}\n")
+        parts.append(instant)
 
     if results:
-        parts.append("\n### Live Web Research Findings")
-        for idx, item in enumerate(results, 1):
-            parts.append(
-                f"{idx}. **[{item['title']}]({item['url']})** *({item['source']})*\n"
-                f"   {item['snippet']}"
-            )
-    elif not cyber_section and not instant:
-        parts.append(
-            "I searched live web sources for your question, but external search returned limited snippets right now. "
-            "You can also add an **OpenRouter API key** in **Settings → AI Configuration** for unrestricted generative reasoning across any topic, "
-            "or paste any **URL / domain** here for an instant live ML + DNS + WHOIS + HTTP scan!"
-        )
+        if not parts:
+            # Synthesize the primary Wikipedia/web answer cleanly as conversational prose
+            primary = results[0]
+            parts.append(f"### {primary['title']}\n")
+            parts.append(primary["snippet"])
+            if len(results) > 1:
+                parts.append("\n### Additional Details & Sources")
+                for item in results[1:5]:
+                    parts.append(f"- **[{item['title']}]({item['url']})** *({item['source']})*: {item['snippet'][:280]}")
+            else:
+                parts.append(f"\n*Source: [{primary['title']}]({primary['url']}) ({primary['source']})*")
+        else:
+            parts.append("\n### Related Research & References")
+            for item in results[:4]:
+                parts.append(f"- **[{item['title']}]({item['url']})** *({item['source']})*: {item['snippet'][:240]}")
 
-    parts.append(
-        "\n---\n"
-        "*Tip: Paste any URL or domain (e.g. `https://example.com` or `aGVsbG93b3JsZA.evil-tunnel.net`) "
-        "to run a full DNS Shield ML + DNS + WHOIS + HTTP inspection, or ask anything about how DNS Shield works.*"
+    if parts:
+        return "\n\n".join(parts)
+
+    # 5. Friendly natural fallback when no search snippet returned
+    return (
+        f"I looked into **\"{user_message.strip()}\"**, and here is how I can help best:\n\n"
+        "- If you're asking about a specific **concept or technology**, try phrasing it with the core topic name (e.g., *\"explain DNSSEC\"*, *\"what is zero trust architecture?\"*, or *\"difference between TCP and UDP\"*) so I can pull detailed references.\n"
+        "- If you want me to **check a website or link**, paste the full domain or URL and I'll run a complete ML + DNS + WHOIS + HTTP scan.\n"
+        "- Or ask me to **perform a task** right here — like switching the site theme, showing recent flagged threats, decoding Base64, or opening another page."
     )
-    return "\n".join(parts)
-

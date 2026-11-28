@@ -109,7 +109,7 @@ export async function streamChatMessage(
   handlers: {
     onStatus?: (status: string) => void
     onChunk: (accumulated: string) => void
-    onDone?: (metadata: string | null) => void | Promise<void>
+    onDone?: (metadata: string | null, clientAction?: { type: string; path?: string } | null) => void | Promise<void>
   }
 ) {
   const resp = await fetch(`${API_BASE}/chat/sessions/${sessionId}/messages`, {
@@ -147,7 +147,7 @@ export async function streamChatMessage(
           handlers.onChunk(accumulated)
         }
         if (json.done && handlers.onDone) {
-          await handlers.onDone(json.metadata ?? null)
+          await handlers.onDone(json.metadata ?? null, json.client_action ?? null)
         }
       } catch {
         // Ignore partial SSE chunks

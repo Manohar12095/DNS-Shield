@@ -13,6 +13,8 @@ from app.ml.features import extract_per_query_features
 from app.services.chat_research import (
     build_local_unlimited_response,
     build_scan_metadata,
+    execute_chat_task,
+    extract_all_targets_from_message,
     extract_target_from_message,
     inspect_url_structure,
 )
@@ -112,4 +114,43 @@ class TestLocalSynthesizer:
         meta_str = build_scan_metadata(scan_data=scan_data)
         assert meta_str is not None
         assert "92.5" in meta_str
+
+    def test_conversational_greetings_and_followup(self):
+        ctx = {"page_context": "/", "total_scans": 3, "flagged_count": 1, "high_volume_count": 0, "low_and_slow_count": 0,
+               "thresholds": {"burst_threshold": 50.0, "entropy_threshold": 3.5, "beaconing_threshold": 0.1}}
+        hi_reply = build_local_unlimited_response("hi", None, None, ctx)
+        assert "DNS Shield AI" in hi_reply
+        assert "API key" not in hi_reply
+
+        meta = build_scan_metadata(scan_data={
+            "target": {"domain": "evil.net"},
+            "domain": "evil.net",
+            "raw_input": "evil.net",
+            "verdict": "High",
+            "combined_risk_score": 88.0,
+            "ml_result": {"is_tunneling": True, "confidence": 0.9, "risk_score": 88.0,
+                          "evidence_text": "High entropy.", "feature_contributions": [], "raw_features": {"entropy": 4.1}},
+            "dns_records": [],
+            "whois": {"registrar": "TestReg", "age_days": 5},
+            "http_info": {"reachable": False},
+            "url_signals": [],
+        })
+        history = [{"role": "assistant", "content": "Scan done", "metadata_json": meta}]
+        followup = build_local_unlimited_response("why was it flagged?", None, None, ctx, history=history)
+        assert "evil.net" in followup
+        assert "88.0/100" in followup
+
+    def test_multi_target_and_tasks(self):
+        targets = extract_all_targets_from_message("compare https://google.com and https://evil-tunnel.net")
+        assert len(targets) == 2
+
+        db_mock = MagicMock()
+        nav = execute_chat_task("open analyze page", db_mock)
+        assert nav is not None and nav["client_action"] == {"type": "navigate", "path": "/analyze"}
+
+        b64 = execute_chat_task("decode aGVsbG93b3JsZA==", db_mock)
+        assert b64 is not None and "helloworld" in b64["reply"]
+
+        calc = execute_chat_task("calculate 12 * 8", db_mock)
+        assert calc is not None and "96" in calc["reply"]
 

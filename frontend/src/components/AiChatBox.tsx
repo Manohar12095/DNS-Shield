@@ -13,6 +13,7 @@ import {
 } from '../api/client'
 import MarkdownRenderer from './MarkdownRenderer'
 import ScanIntelligenceCard from './ScanIntelligenceCard'
+import { useThemeStore } from '../store/themeStore'
 
 const STORAGE_KEY = 'dns_shield_widget_session_id'
 
@@ -119,11 +120,16 @@ export default function AiChatBox() {
           setStatusText('')
           setStreamText(acc)
         },
-        onDone: async () => {
+        onDone: async (_meta, clientAction) => {
           setStreamText('')
           setStatusText('')
           const updated = await getChatMessages(sid)
           setMessages(updated.data)
+          if (clientAction?.type === 'refresh_theme') {
+            await useThemeStore.getState().loadFromServer()
+          } else if (clientAction?.type === 'navigate' && clientAction.path) {
+            navigate(clientAction.path)
+          }
         },
       })
     } catch (e: any) {
@@ -137,10 +143,10 @@ export default function AiChatBox() {
 
   const pageName = PAGE_LABELS[location.pathname] || 'this page'
   const quickPrompts = [
-    { icon: HelpCircle, label: 'How this website works', prompt: 'Explain how DNS Shield works, its architecture, and all its features in detail.' },
-    { icon: Shield, label: `Explain ${pageName}`, prompt: `Explain the ${pageName} page (${location.pathname}) and how I should use its features.` },
-    { icon: Globe, label: 'Scan sample URL', prompt: 'Scan https://aGVsbG93b3JsZHRlc3RkYXRh.evil-tunnel.net and explain all details.' },
-    { icon: Sparkles, label: 'Research DNS tunneling', prompt: 'Research how DNS tunneling tools like iodine and dnscat2 work and how to detect them.' },
+    { icon: HelpCircle, label: 'How this site works', prompt: 'Explain how DNS Shield works and all its features.' },
+    { icon: Shield, label: 'Show recent threats', prompt: 'Show my recent scans and flagged threats.' },
+    { icon: Globe, label: 'Run a test URL scan', prompt: 'Run a test scan' },
+    { icon: Sparkles, label: `Switch theme / ${pageName}`, prompt: 'Switch theme to Midnight Blue' },
   ]
 
   return (
@@ -212,7 +218,7 @@ export default function AiChatBox() {
                 </div>
                 <div style={{ fontSize: '0.68rem', color: 'var(--color-text-muted)', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
                   <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: 'var(--color-primary)' }} />
-                  {engineMode === 'openrouter' ? 'OpenRouter + Live Scanner' : 'Research Engine + URL Scanner'}
+                  {engineMode === 'openrouter' ? 'Online · OpenRouter LLM' : 'Online · Smart Assistant & Scanner'}
                 </div>
               </div>
             </div>
