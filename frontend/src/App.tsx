@@ -2,22 +2,23 @@ import { useEffect } from 'react'
 import { Routes, Route, NavLink, useLocation } from 'react-router-dom'
 import {
   LayoutDashboard, Search, MessageSquare, History,
-  Settings, Shield, Activity
+  Settings, Activity
 } from 'lucide-react'
 import clsx from 'clsx'
 
 import Dashboard from './pages/Dashboard'
 import Analyze from './pages/Analyze'
-
+import Chat from './pages/Chat'
 import HistoryPage from './pages/HistoryPage'
 import SettingsPage from './pages/Settings'
+import AiChatBox from './components/AiChatBox'
 
 import { useThemeStore } from './store/themeStore'
 
 const NAV_ITEMS = [
   { to: '/', icon: LayoutDashboard, label: 'Dashboard' },
   { to: '/analyze', icon: Search, label: 'Analyze' },
-
+  { to: '/chat', icon: MessageSquare, label: 'AI Chat' },
   { to: '/history', icon: History, label: 'History' },
   { to: '/settings', icon: Settings, label: 'Settings' },
 ]
@@ -60,14 +61,20 @@ export default function App() {
       >
         {/* Logo */}
         <div style={{ padding: '0 0.5rem 2rem', display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-          <div style={{
-            width: '36px', height: '36px', borderRadius: '10px',
-            background: 'linear-gradient(135deg, var(--color-primary), var(--color-accent))',
-            display: 'flex', alignItems: 'center', justifyContent: 'center',
-            boxShadow: '0 0 16px var(--color-primary)44',
-          }}>
-            <Shield size={20} color="#000" strokeWidth={2.5} />
-          </div>
+          <img
+            src="/logo.jpg"
+            alt="DNS Shield Logo"
+            style={{
+              width: '42px',
+              height: '42px',
+              borderRadius: '10px',
+              objectFit: 'contain',
+              background: '#000',
+              border: '1px solid var(--color-border)',
+              boxShadow: '0 0 14px var(--color-primary)33',
+              flexShrink: 0,
+            }}
+          />
           <div>
             <div style={{ fontSize: '0.875rem', fontWeight: 700, color: 'var(--color-text)' }}>DNS Shield</div>
             <div style={{ fontSize: '0.65rem', color: 'var(--color-text-muted)', fontWeight: 500 }}>TUNNELING DETECTOR</div>
@@ -121,11 +128,12 @@ export default function App() {
         <Routes>
           <Route path="/" element={<Dashboard />} />
           <Route path="/analyze" element={<Analyze />} />
-
+          <Route path="/chat" element={<Chat />} />
           <Route path="/history" element={<HistoryPage />} />
           <Route path="/settings" element={<SettingsPage />} />
         </Routes>
       </main>
+      <AiChatBox />
     </div>
   )
 }

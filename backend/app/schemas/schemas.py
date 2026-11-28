@@ -64,6 +64,7 @@ class ChatSessionResponse(BaseModel):
 
 class ChatMessageCreate(BaseModel):
     content: str
+    page_context: Optional[str] = None
 
 
 class ChatMessageResponse(BaseModel):
